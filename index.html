@@ -33,13 +33,13 @@
             0 則筆記
           </span>
         </div>
-        <p class="text-sm text-slate-500 mt-1">PWA 就緒版：支援手機全螢幕安裝、離線開啟、圖片 OCR 與備份</p>
+        <p class="text-sm text-slate-500 mt-1">PWA 進階版：編輯、IndexedDB 大容量、OCR 與備份</p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-2 shrink-0">
         <button
           id="export-btn"
           type="button"
-          class="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 hover:border-slate-300 transition"
+          class="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 hover:border-slate-300 transition"
         >
           <span>⬇</span>
           <span>匯出備份</span>
@@ -47,7 +47,7 @@
         <button
           id="import-btn"
           type="button"
-          class="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 hover:border-slate-300 transition"
+          class="inline-flex items-center gap-1 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 hover:border-slate-300 transition"
         >
           <span>⬆</span>
           <span>匯入備份</span>
@@ -228,10 +228,18 @@
     const lightboxImg = document.getElementById('lightbox-img');
     const closeLightbox = document.getElementById('close-lightbox');
 
+    const IDB_NAME = 'quick_notes_db';
+    const IDB_STORE = 'notes';
+    const IDB_VERSION = 1;
+    let dbInstance = null;
+    let storageMode = 'localStorage';
+
     let notes = [];
     let activeTag = null;
     let searchQuery = '';
     let pendingImage = null;
+    let editingId = null;
+    let editRemoveImage = false;
     let isRunningOcr = false;
     let backupTimer = null;
 
@@ -247,23 +255,113 @@
       }, 4500);
     }
 
-    function loadNotes() {
+    function normalizeNote(n) {
+      return {
+        id: String(n.id),
+        text: typeof n.text === 'string' ? n.text : '',
+        tags: Array.isArray(n.tags) ? n.tags.map(String) : [],
+        image: typeof n.image === 'string' ? n.image : null,
+        createdAt: typeof n.createdAt === 'string' ? n.createdAt : formatTimestamp(new Date()),
+        updatedAt: typeof n.updatedAt === 'string' ? n.updatedAt : null
+      };
+    }
+
+    function openDatabase() {
+      return new Promise((resolve, reject) => {
+        if (typeof indexedDB === 'undefined') {
+          reject(new Error('IndexedDB unavailable'));
+          return;
+        }
+        const request = indexedDB.open(IDB_NAME, IDB_VERSION);
+        request.onupgradeneeded = (event) => {
+          const db = event.target.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE, { keyPath: 'id' });
+          }
+        };
+        request.onsuccess = (event) => resolve(event.target.result);
+        request.onerror = () => reject(request.error || new Error('IndexedDB open failed'));
+      });
+    }
+
+    function idbGetAll(db) {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const store = tx.objectStore(IDB_STORE);
+        const req = store.getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function idbReplaceAll(db, items) {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        store.clear();
+        items.forEach((item) => store.put(item));
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function loadNotes() {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        const parsed = raw ? JSON.parse(raw) : [];
-        notes = Array.isArray(parsed)
-          ? parsed.map((n) => ({
-              ...n,
-              tags: Array.isArray(n.tags) ? n.tags : [],
-              image: n.image || null
-            }))
-          : [];
+        dbInstance = await openDatabase();
+        storageMode = 'IndexedDB';
+        const stored = await idbGetAll(dbInstance);
+        let migratedCount = 0;
+
+        // Check if there are legacy notes in localStorage and migrate once
+        let legacyNotes = [];
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          const parsed = raw ? JSON.parse(raw) : [];
+          if (Array.isArray(parsed)) legacyNotes = parsed;
+        } catch (e) {
+          legacyNotes = [];
+        }
+
+        const mergedMap = new Map();
+        stored.forEach((n) => {
+          if (n && n.id) mergedMap.set(String(n.id), normalizeNote(n));
+        });
+        legacyNotes.forEach((n) => {
+          if (n && n.id && !mergedMap.has(String(n.id))) {
+            mergedMap.set(String(n.id), normalizeNote(n));
+            migratedCount += 1;
+          }
+        });
+
+        notes = [...mergedMap.values()].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+        if (migratedCount > 0) {
+          await idbReplaceAll(dbInstance, notes);
+          try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+          showBackupNotice(`已升級至 IndexedDB 大容量儲存，並自動搬移 ${migratedCount} 則舊筆記！`);
+        }
       } catch (e) {
-        notes = [];
+        storageMode = 'localStorage';
+        dbInstance = null;
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          const parsed = raw ? JSON.parse(raw) : [];
+          notes = Array.isArray(parsed) ? parsed.filter((n) => n && n.id).map(normalizeNote) : [];
+        } catch (err) {
+          notes = [];
+        }
       }
+      renderApp();
     }
 
     function saveNotesToStorage() {
+      if (storageMode === 'IndexedDB' && dbInstance) {
+        idbReplaceAll(dbInstance, notes).catch(() => {
+          statusMsg.textContent = '儲存到 IndexedDB 失敗，建議先匯出備份檔。';
+          statusMsg.classList.remove('hidden');
+        });
+        return true;
+      }
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(notes));
         return true;
@@ -491,9 +589,38 @@
         const header = document.createElement('div');
         header.className = 'flex items-center justify-between gap-2 mb-2';
 
+        const timeWrap = document.createElement('div');
+        timeWrap.className = 'flex flex-wrap items-center gap-x-2 gap-y-0.5';
+
         const timeEl = document.createElement('time');
         timeEl.className = 'text-xs font-medium text-slate-400';
         timeEl.textContent = note.createdAt;
+        timeWrap.appendChild(timeEl);
+
+        if (note.updatedAt) {
+          const updatedEl = document.createElement('span');
+          updatedEl.className = 'text-[11px] text-slate-400';
+          updatedEl.textContent = `（已編輯 ${note.updatedAt}）`;
+          timeWrap.appendChild(updatedEl);
+        }
+
+        const actionsWrap = document.createElement('div');
+        actionsWrap.className = 'flex items-center gap-1';
+
+        const isEditing = editingId === note.id;
+
+        if (!isEditing) {
+          const editBtn = document.createElement('button');
+          editBtn.type = 'button';
+          editBtn.className = 'text-xs text-slate-400 hover:text-indigo-600 transition px-2 py-0.5 rounded-md hover:bg-indigo-50';
+          editBtn.textContent = '編輯';
+          editBtn.addEventListener('click', () => {
+            editingId = note.id;
+            editRemoveImage = false;
+            renderNotes();
+          });
+          actionsWrap.appendChild(editBtn);
+        }
 
         const deleteBtn = document.createElement('button');
         deleteBtn.type = 'button';
@@ -501,6 +628,10 @@
         deleteBtn.textContent = '刪除';
         deleteBtn.addEventListener('click', () => {
           notes = notes.filter((item) => item.id !== note.id);
+          if (editingId === note.id) {
+            editingId = null;
+            editRemoveImage = false;
+          }
           if (activeTag && !notes.some((item) => (item.tags || []).includes(activeTag))) {
             activeTag = null;
           }
@@ -508,43 +639,157 @@
           renderApp();
         });
 
-        header.appendChild(timeEl);
-        header.appendChild(deleteBtn);
+        actionsWrap.appendChild(deleteBtn);
+        header.appendChild(timeWrap);
+        header.appendChild(actionsWrap);
         li.appendChild(header);
 
-        if (note.text) {
-          const contentEl = createHighlightedElement(note.text, terms);
-          li.appendChild(contentEl);
-        }
+        if (isEditing) {
+          const editTextarea = document.createElement('textarea');
+          editTextarea.rows = 4;
+          editTextarea.value = note.text || '';
+          editTextarea.placeholder = '修改筆記內容...';
+          editTextarea.className = 'w-full rounded-xl border border-indigo-300 bg-slate-50 px-3 py-2 text-sm text-slate-800 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-200 transition resize-y';
 
-        if (note.image) {
-          const imgEl = document.createElement('img');
-          imgEl.src = note.image;
-          imgEl.alt = '筆記圖片';
-          imgEl.className = 'mt-2.5 rounded-xl max-h-60 w-auto object-contain border border-slate-200 cursor-zoom-in bg-slate-50';
-          imgEl.addEventListener('click', () => {
-            lightboxImg.src = note.image;
-            lightbox.classList.remove('hidden');
+          const editTagInput = document.createElement('input');
+          editTagInput.type = 'text';
+          editTagInput.value = (note.tags || []).join(', ');
+          editTagInput.placeholder = '標籤（空白或逗號分隔）';
+          editTagInput.className = 'mt-2.5 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm text-slate-800 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-200 transition';
+
+          const editError = document.createElement('p');
+          editError.className = 'mt-1.5 text-xs text-rose-600 hidden';
+
+          li.appendChild(editTextarea);
+
+          if (note.image && !editRemoveImage) {
+            const imgEditWrap = document.createElement('div');
+            imgEditWrap.className = 'mt-2.5 flex items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-2.5';
+
+            const imgThumb = document.createElement('img');
+            imgThumb.src = note.image;
+            imgThumb.alt = '筆記圖片';
+            imgThumb.className = 'max-h-28 w-auto rounded-lg border border-slate-200 object-contain bg-white';
+
+            const removeEditImgBtn = document.createElement('button');
+            removeEditImgBtn.type = 'button';
+            removeEditImgBtn.className = 'rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-50 hover:border-rose-200 transition';
+            removeEditImgBtn.textContent = '移除圖片';
+            removeEditImgBtn.addEventListener('click', () => {
+              editRemoveImage = true;
+              imgEditWrap.remove();
+            });
+
+            imgEditWrap.appendChild(imgThumb);
+            imgEditWrap.appendChild(removeEditImgBtn);
+            li.appendChild(imgEditWrap);
+          }
+
+          li.appendChild(editTagInput);
+          li.appendChild(editError);
+
+          const editBtns = document.createElement('div');
+          editBtns.className = 'mt-3 flex items-center justify-end gap-2';
+
+          const cancelEditBtn = document.createElement('button');
+          cancelEditBtn.type = 'button';
+          cancelEditBtn.className = 'rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 transition';
+          cancelEditBtn.textContent = '取消';
+          cancelEditBtn.addEventListener('click', () => {
+            editingId = null;
+            editRemoveImage = false;
+            renderNotes();
           });
-          li.appendChild(imgEl);
-        }
 
-        if (note.tags && note.tags.length > 0) {
-          const tagsWrap = document.createElement('div');
-          tagsWrap.className = 'mt-3 flex flex-wrap gap-1.5';
+          const commitEdit = () => {
+            const updatedText = editTextarea.value.trim();
+            const keptImage = editRemoveImage ? null : note.image;
+            if (!updatedText && !keptImage) {
+              editError.textContent = '筆記不能完全空白，請保留文字或圖片（若不要這則可按刪除）。';
+              editError.classList.remove('hidden');
+              return;
+            }
+            const updatedTags = parseTags(editTagInput.value);
+            notes = notes.map((item) =>
+              item.id === note.id
+                ? {
+                    ...item,
+                    text: updatedText,
+                    tags: updatedTags,
+                    image: keptImage,
+                    updatedAt: formatTimestamp(new Date())
+                  }
+                : item
+            );
+            editingId = null;
+            editRemoveImage = false;
+            if (activeTag && !notes.some((item) => (item.tags || []).includes(activeTag))) {
+              activeTag = null;
+            }
+            saveNotesToStorage();
+            renderApp();
+            showBackupNotice('已儲存筆記修改！');
+          };
 
-          note.tags.forEach((tag) => {
-            const tagBtn = document.createElement('button');
-            tagBtn.type = 'button';
-            tagBtn.className = activeTag === tag
-              ? 'text-xs font-medium px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 transition'
-              : 'text-xs font-medium px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 hover:bg-indigo-50 hover:text-indigo-600 transition';
-            tagBtn.textContent = `#${tag}`;
-            tagBtn.addEventListener('click', () => setActiveTag(tag));
-            tagsWrap.appendChild(tagBtn);
+          const saveEditBtn = document.createElement('button');
+          saveEditBtn.type = 'button';
+          saveEditBtn.className = 'rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-indigo-700 transition';
+          saveEditBtn.textContent = '儲存修改';
+          saveEditBtn.addEventListener('click', commitEdit);
+
+          [editTextarea, editTagInput].forEach((el) => {
+            el.addEventListener('keydown', (e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                commitEdit();
+              } else if (e.key === 'Escape') {
+                editingId = null;
+                editRemoveImage = false;
+                renderNotes();
+              }
+            });
           });
 
-          li.appendChild(tagsWrap);
+          editBtns.appendChild(cancelEditBtn);
+          editBtns.appendChild(saveEditBtn);
+          li.appendChild(editBtns);
+
+          requestAnimationFrame(() => editTextarea.focus());
+        } else {
+          if (note.text) {
+            const contentEl = createHighlightedElement(note.text, terms);
+            li.appendChild(contentEl);
+          }
+
+          if (note.image) {
+            const imgEl = document.createElement('img');
+            imgEl.src = note.image;
+            imgEl.alt = '筆記圖片';
+            imgEl.className = 'mt-2.5 rounded-xl max-h-60 w-auto object-contain border border-slate-200 cursor-zoom-in bg-slate-50';
+            imgEl.addEventListener('click', () => {
+              lightboxImg.src = note.image;
+              lightbox.classList.remove('hidden');
+            });
+            li.appendChild(imgEl);
+          }
+
+          if (note.tags && note.tags.length > 0) {
+            const tagsWrap = document.createElement('div');
+            tagsWrap.className = 'mt-3 flex flex-wrap gap-1.5';
+
+            note.tags.forEach((tag) => {
+              const tagBtn = document.createElement('button');
+              tagBtn.type = 'button';
+              tagBtn.className = activeTag === tag
+                ? 'text-xs font-medium px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-700 transition'
+                : 'text-xs font-medium px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-600 hover:bg-indigo-50 hover:text-indigo-600 transition';
+              tagBtn.textContent = `#${tag}`;
+              tagBtn.addEventListener('click', () => setActiveTag(tag));
+              tagsWrap.appendChild(tagBtn);
+            });
+
+            li.appendChild(tagsWrap);
+          }
         }
 
         notesList.appendChild(li);
@@ -674,13 +919,7 @@
 
           imported.forEach((item) => {
             if (item && typeof item === 'object' && item.id && !existingIds.has(item.id)) {
-              notes.push({
-                id: String(item.id),
-                text: typeof item.text === 'string' ? item.text : '',
-                tags: Array.isArray(item.tags) ? item.tags.map(String) : [],
-                image: typeof item.image === 'string' ? item.image : null,
-                createdAt: typeof item.createdAt === 'string' ? item.createdAt : formatTimestamp(new Date())
-              });
+              notes.push(normalizeNote(item));
               existingIds.add(item.id);
               addedCount += 1;
             }
@@ -778,7 +1017,6 @@
     }
 
     loadNotes();
-    renderApp();
   </script>
 </body>
 </html>
